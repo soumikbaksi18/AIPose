@@ -31,7 +31,7 @@ def calculate_angle(a, b, c):
         
     return angle
 
-# Function to create a hexagon shape for the push-up icon
+# Function to create a hexagon shape for the icon
 def create_hexagon(center, size):
     angles = np.linspace(0, 2*np.pi, 7)[:-1]  # 6 points for hexagon
     points = []
@@ -45,15 +45,22 @@ def create_hexagon(center, size):
 cap = cv2.VideoCapture(0)  # 0 for webcam
 # For video file, use: cap = cv2.VideoCapture('path/to/video.mp4')
 
-# Initialize variables for push-up counting
+# Initialize variables for bicep curl counting
 count = 0
-position = None  # 'up' or 'down'
+position = None  # 'down' or 'up'
 percent = 0
 feedback = None
 good_form = True
+min_angle = 180  # To track the smallest angle during the curl
+stage = None  # To track curl stage
+curl_counter = 0
 
 # Timer for the frame rate
 prev_time = 0
+
+# Create a window and set it to fullscreen
+cv2.namedWindow('Bicep Curl Form Analysis', cv2.WND_PROP_FULLSCREEN)
+cv2.setWindowProperty('Bicep Curl Form Analysis', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
 while cap.isOpened():
     success, image = cap.read()
@@ -97,8 +104,8 @@ while cap.isOpened():
     hexagon = create_hexagon(hex_center, 40)
     cv2.polylines(canvas, [hexagon], True, (255, 255, 255), 3)
     
-    # Draw "Push up" text on red panel
-    cv2.putText(canvas, "Push up", (20, 150), 
+    # Draw "Bicep Curl" text on red panel
+    cv2.putText(canvas, "Bicep Curl", (20, 150), 
                 cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2, cv2.LINE_AA)
     
     # Draw percentage on green panel
@@ -114,28 +121,22 @@ while cap.isOpened():
         # Extract landmarks of interest
         landmarks = results.pose_landmarks.landmark
         
-        # Get coordinates for key points - using the same side as in the example image
-        shoulder = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * width,
-                   landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * height]
-        elbow = [landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].x * width,
-                landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].y * height]
-        wrist = [landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].x * width,
-                landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].y * height]
-        hip = [landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].x * width,
-              landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].y * height]
-        knee = [landmarks[mp_pose.PoseLandmark.LEFT_KNEE.value].x * width,
-               landmarks[mp_pose.PoseLandmark.LEFT_KNEE.value].y * height]
-        ankle = [landmarks[mp_pose.PoseLandmark.LEFT_ANKLE.value].x * width,
-                landmarks[mp_pose.PoseLandmark.LEFT_ANKLE.value].y * height]
+        # Get coordinates for key points - focusing on right arm for bicep curl
+        shoulder = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * width,
+                   landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * height]
+        elbow = [landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x * width,
+                landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y * height]
+        wrist = [landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].x * width,
+                landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].y * height]
+        hip = [landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value].x * width,
+              landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value].y * height]
         
         # Calculate angles
-        shoulder_angle = calculate_angle(hip, shoulder, elbow)
         elbow_angle = calculate_angle(shoulder, elbow, wrist)
-        hip_angle = calculate_angle(shoulder, hip, knee)
-        knee_angle = calculate_angle(hip, knee, ankle)
+        shoulder_stability = calculate_angle(hip, shoulder, elbow)
         
-        # Draw magenta circles at key landmarks (similar to image)
-        for point in [shoulder, elbow, wrist, hip, knee, ankle]:
+        # Draw magenta circles at key landmarks
+        for point in [shoulder, elbow, wrist]:
             cv2.circle(canvas, (int(point[0]), int(point[1])), 12, (255, 0, 255), -1)  # Magenta circles
         
         # Draw white connecting lines between points
@@ -143,54 +144,51 @@ while cap.isOpened():
                  (int(elbow[0]), int(elbow[1])), (255, 255, 255), 2)
         cv2.line(canvas, (int(elbow[0]), int(elbow[1])), 
                  (int(wrist[0]), int(wrist[1])), (255, 255, 255), 2)
-        cv2.line(canvas, (int(shoulder[0]), int(shoulder[1])), 
-                 (int(hip[0]), int(hip[1])), (255, 255, 255), 2)
-        cv2.line(canvas, (int(hip[0]), int(hip[1])), 
-                 (int(knee[0]), int(knee[1])), (255, 255, 255), 2)
-        cv2.line(canvas, (int(knee[0]), int(knee[1])), 
-                 (int(ankle[0]), int(ankle[1])), (255, 255, 255), 2)
         
-        # Display hip angle (matching the image)
-        cv2.putText(canvas, f"{int(hip_angle)} degrees", (int(hip[0]) - 60, int(hip[1]) + 50), 
+        # Display elbow angle
+        cv2.putText(canvas, f"{int(elbow_angle)} degrees", (int(elbow[0]) - 60, int(elbow[1]) + 50), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
         
-        # Display shoulder angle 
-        cv2.putText(canvas, f"{int(shoulder_angle)} degrees", (int(shoulder[0]) - 60, int(shoulder[1]) + 50), 
+        # Display shoulder stability angle
+        cv2.putText(canvas, f"{int(shoulder_stability)} degrees", (int(shoulder[0]) - 60, int(shoulder[1]) + 50), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
         
-        # Check form quality
+        # Bicep curl logic
         good_form = True
         
-        # Push-up form analysis using angles
-        if 160 <= hip_angle <= 180 and 150 <= shoulder_angle <= 180:
-            # Push-up position detected
-            if elbow_angle > 150:  # Up position
-                position = "up"
-                percent = 100
-                feedback = "Good position"
-            elif elbow_angle < 90:  # Down position
-                position = "down"
-                percent = 0
-                if position == "up":  # If previously in up position, count a push-up
-                    count += 1
-                feedback = "Push up"
-            else:  # In between
-                percent = (elbow_angle - 90) * (100 / 60)  # Scale between 0-100%
-                feedback = "Halfway"
-                
-            # Check if back is straight
-            if hip_angle < 160:
-                feedback = "Attention! Not perfect Long Line Body"
-                good_form = False
-        
-        # Draw push-up count on panel
+        # Check if the elbow is at appropriate angle for curl
+        if elbow_angle < min_angle:
+            min_angle = elbow_angle
+            
+        # Check curl stage
+        if elbow_angle > 160:
+            stage = "down"
+            percent = 0
+        elif elbow_angle < 30:
+            if stage == "down":
+                stage = "up"
+                count += 1
+                min_angle = 180  # Reset for next rep
+            percent = 100
+        else:
+            # Calculate percentage based on angle (160° down to 30° up)
+            percent = 100 - ((elbow_angle - 30) * 100 / 130)
+            
+        # Check form quality
+        if shoulder_stability < 70 or shoulder_stability > 110:
+            feedback = "Attention! Keep your upper arm stable"
+            good_form = False
+        else:
+            feedback = "Good form"
+            
+        # Draw bicep curl count on panel
         cv2.putText(canvas, f"Count: {count}", (20, 100), 
                     cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2, cv2.LINE_AA)
         
-        # Draw form feedback centered at top (matching the image)
+        # Draw form feedback centered at top
         if feedback and not good_form:
             # Draw the warning text in red
-            cv2.putText(canvas, "Attention! Not perfect Long Line Body", (width//2 - 300, 90), 
+            cv2.putText(canvas, "Attention! Keep your upper arm stable", (width//2 - 300, 90), 
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2, cv2.LINE_AA)
     
     # Draw performance meter on right side green panel (vertical bar)
@@ -202,8 +200,8 @@ while cap.isOpened():
     cv2.putText(canvas, "100 %", (width-int(width * 0.09), height - 20), 
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
     
-    # Display the resulting image
-    cv2.imshow('Push-up Form Analysis', canvas)
+    # Display the resulting image in fullscreen
+    cv2.imshow('Bicep Curl Form Analysis', canvas)
     
     # Break the loop if 'q' is pressed
     if cv2.waitKey(5) & 0xFF == ord('q'):
