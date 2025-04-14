@@ -10,21 +10,21 @@ import threading
 from fastapi import FastAPI, WebSocket, BackgroundTasks
 from fastapi.responses import HTMLResponse
 
-# --- FastAPI setup ---
+
 app = FastAPI(title="Exercise Tracker API")
 
-# --- State ---
+
 exercise_stats = {
     "bicep_curl": {"count": 0, "stage": None},
     "pushup":     {"count": 0, "stage": None}
 }
 current_exercise = "bicep_curl"
 
-# Thread control
+
 video_thread = None
 video_thread_lock = threading.Lock()
 
-# --- MediaPipe Pose setup ---
+
 mp_pose = mp.solutions.pose
 pose = mp_pose.Pose(
     static_image_mode=False,
@@ -33,7 +33,7 @@ pose = mp_pose.Pose(
     min_tracking_confidence=0.5
 )
 
-# --- Utility: angle calculation ---
+
 def calculate_angle(a, b, c):
     a = np.array(a)
     b = np.array(b)
@@ -42,7 +42,7 @@ def calculate_angle(a, b, c):
     angle = np.abs(radians * 180.0 / np.pi)
     return angle if angle <= 180 else 360 - angle
 
-# --- WebSocket endpoint ---
+
 connected_clients = []
 
 @app.websocket("/ws")
@@ -69,7 +69,7 @@ async def broadcast_stats():
         except:
             pass
 
-# --- REST endpoints ---
+
 @app.get("/stats")
 async def get_stats():
     return exercise_stats
@@ -91,14 +91,14 @@ async def select_exercise(
     if exercise_type not in exercise_stats:
         return {"message": "Invalid exercise type. Use 'bicep_curl' or 'pushup'", "success": False}
 
-    # 1) Switch current exercise
+    
     current_exercise = exercise_type
 
-    # 2) Reset its counter & stage
+  
     exercise_stats[exercise_type]["count"] = 0
     exercise_stats[exercise_type]["stage"] = None
 
-    # 3) Launch camera loop once (if not already running)
+   
     with video_thread_lock:
         if video_thread is None or not video_thread.is_alive():
             video_thread = threading.Thread(target=process_video, daemon=True)
@@ -109,7 +109,7 @@ async def select_exercise(
         "success": True
     }
 
-# --- Frontend page ---
+
 @app.get("/", response_class=HTMLResponse)
 async def get():
     return """
@@ -171,7 +171,7 @@ async def get():
     </html>
     """
 
-# --- Video processing & exercise logic ---
+
 def process_video():
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
