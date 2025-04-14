@@ -236,9 +236,9 @@ def _process_bicep(lm, w, h, img):
                 str(int(angle)),
                 (int(elbow[0]) - 40, int(elbow[1]) + 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,0,255), 2)
-    if angle > 160:
+    if angle > 150:
         exercise_stats["bicep_curl"]["stage"] = "down"
-    if angle < 30 and exercise_stats["bicep_curl"]["stage"] == "down":
+    if angle < 40 and exercise_stats["bicep_curl"]["stage"] == "down":
         exercise_stats["bicep_curl"]["stage"] = "up"
         exercise_stats["bicep_curl"]["count"] += 1
         asyncio.run(broadcast_stats())
