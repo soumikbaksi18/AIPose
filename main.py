@@ -184,7 +184,10 @@ def process_video():
     # Set up video capture
     cap = cv2.VideoCapture(0)  # 0 for webcam
     
-    while cap.isOpened():
+    # Flag to track if exit button is clicked
+    exit_button_clicked = False
+    
+    while cap.isOpened() and not exit_button_clicked:
         success, image = cap.read()
         if not success:
             print("Failed to read from webcam")
@@ -223,14 +226,48 @@ def process_video():
         cv2.putText(fullscreen, f"Count: {exercise_stats[current_exercise]['count']}", 
                    (width//2 - 120, 150), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 255, 0), 3, cv2.LINE_AA)
         
+        # Add a red exit button in the top right corner
+        exit_button_size = 20
+        exit_button_margin = 10
+        exit_button_pos = (width - exit_button_size - exit_button_margin, exit_button_margin)
+        exit_button_end = (width - exit_button_margin, exit_button_size + exit_button_margin)
+        
+        # Draw red rectangle for exit button
+        cv2.rectangle(fullscreen, exit_button_pos, exit_button_end, (0, 0, 255), -1)
+        
+        # Draw X symbol on the button
+        x_margin = 10
+        cv2.line(fullscreen, 
+                (exit_button_pos[0] + x_margin, exit_button_pos[1] + x_margin), 
+                (exit_button_end[0] - x_margin, exit_button_end[1] - x_margin), 
+                (255, 255, 255), 3)
+        cv2.line(fullscreen, 
+                (exit_button_pos[0] + x_margin, exit_button_end[1] - x_margin), 
+                (exit_button_end[0] - x_margin, exit_button_pos[1] + x_margin), 
+                (255, 255, 255), 3)
+        
         # Create a fullscreen window and show the image with annotations
         cv2.namedWindow('Exercise Tracker', cv2.WND_PROP_FULLSCREEN)
         cv2.setWindowProperty('Exercise Tracker', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         cv2.imshow('Exercise Tracker', fullscreen)
         
+        # Get keyboard and mouse events
+        key = cv2.waitKey(5) & 0xFF
+        
         # Break the loop if 'q' is pressed
-        if cv2.waitKey(5) & 0xFF == ord('q'):
+        if key == ord('q'):
             break
+            
+        # Check for mouse clicks on the exit button
+        def mouse_callback(event, x, y, flags, param):
+            nonlocal exit_button_clicked
+            if event == cv2.EVENT_LBUTTONDOWN:
+                if (exit_button_pos[0] <= x <= exit_button_end[0] and 
+                    exit_button_pos[1] <= y <= exit_button_end[1]):
+                    exit_button_clicked = True
+        
+        # Set mouse callback for the window
+        cv2.setMouseCallback('Exercise Tracker', mouse_callback)
     
     # Release resources
     cap.release()
