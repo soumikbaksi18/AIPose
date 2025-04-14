@@ -2,28 +2,29 @@ import cv2
 import numpy as np
 import mediapipe as mp
 import math
-import time
 import uvicorn
-from fastapi import FastAPI, WebSocket
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
 import json
 import asyncio
 import threading
 
-# Initialize FastAPI
+from fastapi import FastAPI, WebSocket, BackgroundTasks
+from fastapi.responses import HTMLResponse
+
+# --- FastAPI setup ---
 app = FastAPI(title="Exercise Tracker API")
 
-# Initialize exercise counters and state
+# --- State ---
 exercise_stats = {
     "bicep_curl": {"count": 0, "stage": None},
-    "pushup": {"count": 0, "stage": None}
+    "pushup":     {"count": 0, "stage": None}
 }
-
-# Current exercise selection
 current_exercise = "bicep_curl"
 
-# Initialize MediaPipe Pose
+# Thread control
+video_thread = None
+video_thread_lock = threading.Lock()
+
+# --- MediaPipe Pose setup ---
 mp_pose = mp.solutions.pose
 pose = mp_pose.Pose(
     static_image_mode=False,
@@ -32,58 +33,83 @@ pose = mp_pose.Pose(
     min_tracking_confidence=0.5
 )
 
-# Function to calculate angle between three points
+# --- Utility: angle calculation ---
 def calculate_angle(a, b, c):
-    a = np.array(a)  # First point
-    b = np.array(b)  # Mid point
-    c = np.array(c)  # End point
-    
-    # Calculate vectors
+    a = np.array(a)
+    b = np.array(b)
+    c = np.array(c)
     radians = np.arctan2(c[1] - b[1], c[0] - b[0]) - np.arctan2(a[1] - b[1], a[0] - b[0])
     angle = np.abs(radians * 180.0 / np.pi)
-    
-    # Ensure the angle is between 0 and 180
-    if angle > 180.0:
-        angle = 360 - angle
-        
-    return angle
+    return angle if angle <= 180 else 360 - angle
 
-# For WebSocket connections
+# --- WebSocket endpoint ---
 connected_clients = []
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    global current_exercise
     await websocket.accept()
     connected_clients.append(websocket)
     try:
         while True:
-            # Receive and process any messages from client
             data = await websocket.receive_text()
             data = json.loads(data)
-            
-            # Handle exercise selection messages
             if "exercise" in data:
-                global current_exercise
                 current_exercise = data["exercise"]
-                print(f"Changed exercise to: {current_exercise}")
-            
-            # Send current stats
             await websocket.send_json(exercise_stats)
     except Exception as e:
         print(f"WebSocket error: {e}")
     finally:
         connected_clients.remove(websocket)
 
-# Function to broadcast stats to all connected clients
 async def broadcast_stats():
-    if connected_clients:
-        for client in connected_clients:
-            try:
-                await client.send_json(exercise_stats)
-            except Exception as e:
-                print(f"Error broadcasting to client: {e}")
+    for ws in connected_clients:
+        try:
+            await ws.send_json(exercise_stats)
+        except:
+            pass
 
-# Simple HTML page for the frontend
+# --- REST endpoints ---
+@app.get("/stats")
+async def get_stats():
+    return exercise_stats
+
+@app.post("/reset")
+async def reset_counters():
+    for ex in exercise_stats.values():
+        ex["count"] = 0
+        ex["stage"] = None
+    return {"message": "Counters reset successfully"}
+
+@app.post("/select/{exercise_type}")
+async def select_exercise(
+    exercise_type: str,
+    background_tasks: BackgroundTasks
+):
+    global current_exercise, video_thread
+
+    if exercise_type not in exercise_stats:
+        return {"message": "Invalid exercise type. Use 'bicep_curl' or 'pushup'", "success": False}
+
+    # 1) Switch current exercise
+    current_exercise = exercise_type
+
+    # 2) Reset its counter & stage
+    exercise_stats[exercise_type]["count"] = 0
+    exercise_stats[exercise_type]["stage"] = None
+
+    # 3) Launch camera loop once (if not already running)
+    with video_thread_lock:
+        if video_thread is None or not video_thread.is_alive():
+            video_thread = threading.Thread(target=process_video, daemon=True)
+            video_thread.start()
+
+    return {
+        "message": f"Selected '{exercise_type}', counter reset & camera opened.",
+        "success": True
+    }
+
+# --- Frontend page ---
 @app.get("/", response_class=HTMLResponse)
 async def get():
     return """
@@ -125,259 +151,165 @@ async def get():
             let ws = new WebSocket(`ws://${window.location.host}/ws`);
             let currentExercise = 'bicep_curl';
             
-            ws.onopen = function() {
-                console.log('Connected to server');
-            };
-            
-            ws.onmessage = function(event) {
-                const data = JSON.parse(event.data);
+            ws.onopen = () => console.log('Connected to server');
+            ws.onmessage = e => {
+                const data = JSON.parse(e.data);
                 document.getElementById('count').textContent = data[currentExercise].count;
             };
             
-            function selectExercise(exercise) {
-                currentExercise = exercise;
-                
-                // Update UI
-                document.getElementById('currentExercise').textContent = 
-                    `Current Exercise: ${exercise === 'bicep_curl' ? 'Bicep Curl' : 'Pushup'}`;
-                
-                // Update active button
-                document.getElementById('bicepBtn').classList.remove('active');
-                document.getElementById('pushupBtn').classList.remove('active');
-                
-                if (exercise === 'bicep_curl') {
-                    document.getElementById('bicepBtn').classList.add('active');
-                } else {
-                    document.getElementById('pushupBtn').classList.add('active');
-                }
-                
-                // Send to server
-                ws.send(JSON.stringify({exercise: exercise}));
+            function selectExercise(ex) {
+                currentExercise = ex;
+                document.getElementById('currentExercise').textContent =
+                    `Current Exercise: ${ex === 'bicep_curl' ? 'Bicep Curl' : 'Pushup'}`;
+                document.getElementById('bicepBtn').classList.toggle('active', ex === 'bicep_curl');
+                document.getElementById('pushupBtn').classList.toggle('active', ex === 'pushup');
+                ws.send(JSON.stringify({ exercise: ex }));
+                fetch(`/select/${ex}`, { method: 'POST' });
             }
         </script>
     </body>
     </html>
     """
 
-# REST API endpoints
-@app.get("/stats")
-async def get_stats():
-    return exercise_stats
-
-@app.post("/reset")
-async def reset_counters():
-    exercise_stats["bicep_curl"]["count"] = 0
-    exercise_stats["pushup"]["count"] = 0
-    return {"message": "Counters reset successfully"}
-
-@app.post("/select/{exercise_type}")
-async def select_exercise(exercise_type: str):
-    global current_exercise
-    if exercise_type in ["bicep_curl", "pushup"]:
-        current_exercise = exercise_type
-        return {"message": f"Selected exercise: {exercise_type}", "success": True}
-    else:
-        return {"message": "Invalid exercise type. Use 'bicep_curl' or 'pushup'", "success": False}
-
-# Function to process webcam feed and count exercises
+# --- Video processing & exercise logic ---
 def process_video():
-    # Set up video capture
-    cap = cv2.VideoCapture(0)  # 0 for webcam
-    
-    # Flag to track if exit button is clicked
-    exit_button_clicked = False
-    
-    while cap.isOpened() and not exit_button_clicked:
-        success, image = cap.read()
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        print("Failed to open webcam")
+        return
+
+    exit_clicked = False
+    win_w = 0
+
+    def mouse_cb(event, x, y, flags, param):
+        nonlocal exit_clicked, win_w
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if x > win_w - 30 and y < 30:
+                exit_clicked = True
+
+    window_name = 'Exercise Tracker'
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(window_name, mouse_cb)
+
+    while cap.isOpened() and not exit_clicked:
+        success, frame = cap.read()
         if not success:
-            print("Failed to read from webcam")
+            print("Failed to read frame")
             break
-        
-        # Flip the image horizontally for a mirror effect
-        image = cv2.flip(image, 1)
-        height, width, _ = image.shape
-        
-        # Convert the BGR image to RGB for MediaPipe
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        
-        # Process the image with MediaPipe Pose
-        results = pose.process(image_rgb)
-        
+
+        image = cv2.flip(frame, 1)
+        h, w, _ = image.shape
+        win_w = w
+
+        img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        results = pose.process(img_rgb)
+
         if results.pose_landmarks:
-            # Extract landmarks of interest
-            landmarks = results.pose_landmarks.landmark
-            
+            lm = results.pose_landmarks.landmark
             if current_exercise == "bicep_curl":
-                # Process bicep curl
-                process_bicep_curl(landmarks, width, height, image)
+                _process_bicep(lm, w, h, image)
             else:
-                # Process pushup
-                process_pushup(landmarks, width, height, image)
-        
-        # Create a fullscreen window
-        fullscreen = np.zeros((height, width, 3), dtype=np.uint8)
-        fullscreen = image.copy()
-        
-        # Add larger exercise count display
-        cv2.putText(fullscreen, f"{current_exercise.replace('_', ' ').title()}", 
-                   (width//2 - 150, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 2, cv2.LINE_AA)
-        
-        # Display count in large font at the center top
-        cv2.putText(fullscreen, f"Count: {exercise_stats[current_exercise]['count']}", 
-                   (width//2 - 120, 150), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 255, 0), 3, cv2.LINE_AA)
-        
-        # Add a red exit button in the top right corner
-        exit_button_size = 20
-        exit_button_margin = 10
-        exit_button_pos = (width - exit_button_size - exit_button_margin, exit_button_margin)
-        exit_button_end = (width - exit_button_margin, exit_button_size + exit_button_margin)
-        
-        # Draw red rectangle for exit button
-        cv2.rectangle(fullscreen, exit_button_pos, exit_button_end, (0, 0, 255), -1)
-        
-        # Draw X symbol on the button
-        x_margin = 10
-        cv2.line(fullscreen, 
-                (exit_button_pos[0] + x_margin, exit_button_pos[1] + x_margin), 
-                (exit_button_end[0] - x_margin, exit_button_end[1] - x_margin), 
-                (255, 255, 255), 3)
-        cv2.line(fullscreen, 
-                (exit_button_pos[0] + x_margin, exit_button_end[1] - x_margin), 
-                (exit_button_end[0] - x_margin, exit_button_pos[1] + x_margin), 
-                (255, 255, 255), 3)
-        
-        # Create a fullscreen window and show the image with annotations
-        cv2.namedWindow('Exercise Tracker', cv2.WND_PROP_FULLSCREEN)
-        cv2.setWindowProperty('Exercise Tracker', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-        cv2.imshow('Exercise Tracker', fullscreen)
-        
-        # Get keyboard and mouse events
-        key = cv2.waitKey(5) & 0xFF
-        
-        # Break the loop if 'q' is pressed
-        if key == ord('q'):
+                _process_pushup(lm, w, h, image)
+
+        cv2.putText(image,
+                    current_exercise.replace('_',' ').title(),
+                    (w//2 - 150, 70),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255,255,255), 2)
+        cv2.putText(image,
+                    f"Count: {exercise_stats[current_exercise]['count']}",
+                    (w//2 - 120, 150),
+                    cv2.FONT_HERSHEY_SIMPLEX, 2, (0,255,0), 3)
+
+        cv2.rectangle(image, (w-30, 0), (w, 30), (0,0,255), -1)
+        cv2.line(image, (w-25, 5), (w-5, 25), (255,255,255), 2)
+        cv2.line(image, (w-25, 25), (w-5, 5), (255,255,255), 2)
+
+        cv2.imshow(window_name, image)
+        if cv2.waitKey(5) & 0xFF == ord('q'):
             break
-            
-        # Check for mouse clicks on the exit button
-        def mouse_callback(event, x, y, flags, param):
-            nonlocal exit_button_clicked
-            if event == cv2.EVENT_LBUTTONDOWN:
-                if (exit_button_pos[0] <= x <= exit_button_end[0] and 
-                    exit_button_pos[1] <= y <= exit_button_end[1]):
-                    exit_button_clicked = True
-        
-        # Set mouse callback for the window
-        cv2.setMouseCallback('Exercise Tracker', mouse_callback)
-    
-    # Release resources
+
     cap.release()
     cv2.destroyAllWindows()
 
-# Function to process bicep curl
-def process_bicep_curl(landmarks, width, height, image):
-    # Get coordinates for key points
-    shoulder = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * width,
-               landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * height]
-    elbow = [landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x * width,
-            landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y * height]
-    wrist = [landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].x * width,
-            landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].y * height]
-    
-    # Calculate elbow angle
-    elbow_angle = calculate_angle(shoulder, elbow, wrist)
-    
-    # Draw key points
-    for point in [shoulder, elbow, wrist]:
-        cv2.circle(image, (int(point[0]), int(point[1])), 8, (0, 255, 0), -1)
-    
-    # Draw connecting lines
-    cv2.line(image, (int(shoulder[0]), int(shoulder[1])), 
-             (int(elbow[0]), int(elbow[1])), (255, 255, 255), 2)
-    cv2.line(image, (int(elbow[0]), int(elbow[1])), 
-             (int(wrist[0]), int(wrist[1])), (255, 255, 255), 2)
-    
-    # Display angle
-    cv2.putText(image, f"{int(elbow_angle)}", (int(elbow[0]) - 50, int(elbow[1])), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
-    
-    # Bicep curl logic
-    if elbow_angle > 160:
+def _process_bicep(lm, w, h, img):
+    # Get key landmarks for the right arm
+    shoulder = [lm[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * w,
+                lm[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * h]
+    elbow    = [lm[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x * w,
+                lm[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y * h]
+    wrist    = [lm[mp_pose.PoseLandmark.RIGHT_WRIST.value].x * w,
+                lm[mp_pose.PoseLandmark.RIGHT_WRIST.value].y * h]
+
+    # Calculate the angle at the elbow
+    angle = calculate_angle(shoulder, elbow, wrist)
+
+    # Draw the key points and lines
+    for p in (shoulder, elbow, wrist):
+        cv2.circle(img, (int(p[0]), int(p[1])), 8, (0,255,0), -1)
+    cv2.line(img, (int(shoulder[0]), int(shoulder[1])),
+             (int(elbow[0]), int(elbow[1])), (255,255,255), 2)
+    cv2.line(img, (int(elbow[0]), int(elbow[1])),
+             (int(wrist[0]), int(wrist[1])), (255,255,255), 2)
+
+    # Overlay the angle text near the elbow
+    cv2.putText(img,
+                str(int(angle)),
+                (int(elbow[0]) - 40, int(elbow[1]) + 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,0,255), 2)
+
+    # Update stage and counter
+    if angle > 160:
         exercise_stats["bicep_curl"]["stage"] = "down"
-    elif elbow_angle < 30 and exercise_stats["bicep_curl"]["stage"] == "down":
+    if angle < 30 and exercise_stats["bicep_curl"]["stage"] == "down":
         exercise_stats["bicep_curl"]["stage"] = "up"
         exercise_stats["bicep_curl"]["count"] += 1
-        # Create task to broadcast stats
         asyncio.run(broadcast_stats())
 
-# Function to process pushup
-def process_pushup(landmarks, width, height, image):
-    # Get coordinates for pushup analysis
-    left_shoulder = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * width,
-                    landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * height]
-    left_elbow = [landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].x * width,
-                 landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].y * height]
-    left_wrist = [landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].x * width,
-                 landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].y * height]
-    
-    right_shoulder = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * width,
-                     landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * height]
-    right_elbow = [landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x * width,
-                  landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y * height]
-    right_wrist = [landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].x * width,
-                  landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].y * height]
-    
-    # Calculate angles for both arms
-    left_angle = calculate_angle(left_shoulder, left_elbow, left_wrist)
+def _process_pushup(lm, w, h, img):
+    # Get key landmarks for both arms
+    left_shoulder  = [lm[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x * w,
+                      lm[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y * h]
+    left_elbow     = [lm[mp_pose.PoseLandmark.LEFT_ELBOW.value].x * w,
+                      lm[mp_pose.PoseLandmark.LEFT_ELBOW.value].y * h]
+    left_wrist     = [lm[mp_pose.PoseLandmark.LEFT_WRIST.value].x * w,
+                      lm[mp_pose.PoseLandmark.LEFT_WRIST.value].y * h]
+    right_shoulder = [lm[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x * w,
+                      lm[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y * h]
+    right_elbow    = [lm[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x * w,
+                      lm[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y * h]
+    right_wrist    = [lm[mp_pose.PoseLandmark.RIGHT_WRIST.value].x * w,
+                      lm[mp_pose.PoseLandmark.RIGHT_WRIST.value].y * h]
+
+    # Calculate angles for left and right arms
+    left_angle  = calculate_angle(left_shoulder, left_elbow, left_wrist)
     right_angle = calculate_angle(right_shoulder, right_elbow, right_wrist)
-    
-    # Take the average angle
-    avg_angle = (left_angle + right_angle) / 2
-    
-    # Draw key points with larger circles for better visibility
-    key_points = [left_shoulder, left_elbow, left_wrist, right_shoulder, right_elbow, right_wrist]
-    for point in key_points:
-        cv2.circle(image, (int(point[0]), int(point[1])), 15, (0, 255, 0), -1)
-    
-    # Draw connecting lines for both arms with thicker lines
-    cv2.line(image, (int(left_shoulder[0]), int(left_shoulder[1])), 
-             (int(left_elbow[0]), int(left_elbow[1])), (255, 255, 255), 4)
-    cv2.line(image, (int(left_elbow[0]), int(left_elbow[1])), 
-             (int(left_wrist[0]), int(left_wrist[1])), (255, 255, 255), 4)
-             
-    cv2.line(image, (int(right_shoulder[0]), int(right_shoulder[1])), 
-             (int(right_elbow[0]), int(right_elbow[1])), (255, 255, 255), 4)
-    cv2.line(image, (int(right_elbow[0]), int(right_elbow[1])), 
-             (int(right_wrist[0]), int(right_wrist[1])), (255, 255, 255), 4)
-    
-    # Display arm angles in a more visible way
-    cv2.putText(image, f"Left Arm: {int(left_angle)}°", (int(width/4) - 100, height - 70), 
-                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 0), 3, cv2.LINE_AA)
-    cv2.putText(image, f"Right Arm: {int(right_angle)}°", (int(width*3/4) - 100, height - 70), 
-                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 0), 3, cv2.LINE_AA)
-    
-    # Display average angle
-    cv2.putText(image, f"Avg Angle: {int(avg_angle)}°", (width//2 - 120, height - 20), 
-                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 0), 3, cv2.LINE_AA)
-    
-    # Pushup logic: when arms bend below threshold and then straighten
-    if avg_angle < 90:  # Arms bent
+    avg_angle   = (left_angle + right_angle) / 2
+
+    # Draw the key landmarks as circles
+    for p in (left_shoulder, left_elbow, left_wrist,
+              right_shoulder, right_elbow, right_wrist):
+        cv2.circle(img, (int(p[0]), int(p[1])), 15, (0,255,0), -1)
+
+    # Overlay the left and right angle texts near each elbow
+    cv2.putText(img,
+                str(int(left_angle)),
+                (int(left_elbow[0]) - 40, int(left_elbow[1]) + 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,0,255), 2)
+    cv2.putText(img,
+                str(int(right_angle)),
+                (int(right_elbow[0]) + 20, int(right_elbow[1]) + 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,0,255), 2)
+
+    # (Additional drawing of connecting lines can be added as desired)
+
+    # Update stage and counter based on the average angle
+    if avg_angle < 90:
         exercise_stats["pushup"]["stage"] = "down"
-    elif avg_angle > 160 and exercise_stats["pushup"]["stage"] == "down":  # Arms extended
+    if avg_angle > 160 and exercise_stats["pushup"]["stage"] == "down":
         exercise_stats["pushup"]["stage"] = "up"
         exercise_stats["pushup"]["count"] += 1
-        # Create task to broadcast stats
         asyncio.run(broadcast_stats())
 
-# Function to run FastAPI server in a separate thread
-def run_server():
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-
+# --- Entrypoint ---
 if __name__ == "__main__":
-    # Start FastAPI server in a separate thread
-    server_thread = threading.Thread(target=run_server, daemon=True)
-    server_thread.start()
-    
-    # Run the video processing in the main thread
-    print("Starting exercise tracker. Press 'q' to quit.")
-    print("Access web interface at http://localhost:8000")
-    process_video()
+    uvicorn.run(app, host="0.0.0.0", port=8000)
